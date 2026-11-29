@@ -220,15 +220,48 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  /** The machine whose Claude Code last answered with figures. */
+  let usageHost: string | undefined;
+
+  async function claudeUsageOn(
+    hostId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<ClaudeUsage | null> {
+    const usage = await bb.sdk.system.usageLimits({
+      providerId: CLAUDE_PROVIDER_ID,
+      ...(hostId ? { hostId } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    return claudeUsageOf(usage);
+  }
+
+  /**
+   * Usage from the machine where Claude Code is signed in. Without a host, bb
+   * asks the server's own machine, which may be a cloud host with no Claude
+   * login while the user's laptop has one. So when that machine has no
+   * figures, try the other connected machines and stick with the one that has.
+   */
+  async function readClaudeUsage(signal?: AbortSignal): Promise<ClaudeUsage | null> {
+    const first = await claudeUsageOn(usageHost, signal);
+    if (first?.status === "ok" || first?.status === "error") return first;
+    const hosts = await bb.sdk.hosts.list(signal ? { signal } : {}).catch(() => []);
+    for (const host of hosts) {
+      if (host.status !== "connected" || host.id === usageHost) continue;
+      const other = await claudeUsageOn(host.id, signal).catch(() => null);
+      if (other?.status === "ok") {
+        if (usageHost !== host.id) bb.log.info(`claude usage: reading from ${host.name}`);
+        usageHost = host.id;
+        return other;
+      }
+    }
+    return first;
+  }
+
   async function poll(signal?: AbortSignal): Promise<Snapshot> {
     if (inFlight) return inFlight;
     inFlight = (async () => {
       try {
-        const usage = await bb.sdk.system.usageLimits({
-          providerId: CLAUDE_PROVIDER_ID,
-          ...(signal ? { signal } : {}),
-        });
-        current = toSnapshot(claudeUsageOf(usage), current);
+        current = toSnapshot(await readClaudeUsage(signal), current);
       } catch (error) {
         if (signal?.aborted) return current;
         const message = error instanceof Error ? error.message : String(error);
